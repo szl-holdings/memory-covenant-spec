@@ -24,6 +24,10 @@
 
 > **The play:** *Give away the covenant; sell the control plane.*
 
+## Scope and data boundary
+
+The stated folder scope is spec text, a conformance suite, and platform adapters. It does not change the existing covenant engine in `src/lib/covenant`. Clinical and data-acceptance boundaries are UNKNOWN: the excerpt does not establish a non-clinical or synthetic-only scope or state whether patient data or PHI are accepted.
+
 ## Honest status (read this first)
 
 - This folder is **spec text + conformance suite + platform adapters**. It does not change the existing covenant engine in `src/lib/covenant`.
@@ -33,6 +37,14 @@
 - Λ = Conjecture 1 — never a theorem. Software status: SPEC DRAFT. No production ATO claimed.
 
 ## Quickstart (clean machine, stdlib only)
+
+## What this is NOT
+
+- This reference claims no conformance level. Every level starts at C0, which requires a DSSE receipt on every WRITE/INGEST.
+- Receipts produced here are not signed envelopes. They are UNSIGNED_HONEST canonical JSON, SHA3-256 hash-chained, with no signature fabricated; signed DSSE/ECDSA-P256 envelopes come from `szl-receipt` per governed-receipt-spec.
+- The Mem0 and Zep adapters are demo-grade mappings, not the reference plane. InMemoryPlane is the reference plane for tests and demos.
+- This is not a production ATO claim. Software status is SPEC DRAFT, and Λ is Conjecture 1, never a theorem.
+- These controls validate this reference implementation; they do not prove correspondence to a deployed runtime or qualify witness deployment.
 
 ```bash
 python -B conformance/suite.py   # T1–T14; exit 0 iff every test passes

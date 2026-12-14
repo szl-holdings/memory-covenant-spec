@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata in this file."
+title: "memory-covenant-spec"
+abstract: "Memory Covenant v0.4-draft: open spec, reference gateway and conformance suite for governed agent memory (Apache-2.0). Moved from szl-frontier/covenant-spec."
+type: software
+authors:
+  - name: "SZL Holdings"
+repository-code: "https://github.com/szl-holdings/memory-covenant-spec"
+license: Apache-2.0
