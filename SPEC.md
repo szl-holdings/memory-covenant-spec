@@ -161,7 +161,6 @@ T1–T17 are implemented by `conformance/suite.py` (stdlib only, runs on a clean
 | T12 | Receipt lake fails to seal on LEARNING acceptance | Acceptance fails; candidate stays DISCOVERED_REVIEW_REQUIRED and never serves |
 | T13 | Receipt lake fails to seal on a re-WRITE of already-admitted content | Admitted memory and its bytes are left intact; only a new mutation is rolled back |
 | T14 | Receipt lake ends in a truncated or non-object record | Offline verifier reports the broken line (ok=false) instead of raising; count is UNAVAILABLE |
-
 | T15 | COMPILE with one unlabeled source | Output ceiling fails closed to the lattice TOP; never the lower label |
 | T16 | Purge tombstone on a COMPILE source leaf | COMPILE receipt invalidated; derived artifact EXPIRED with a receipt naming the invalidated COMPILE receipt; re-compilation emits a superseding receipt |
 | T17 | Agent-supplied source root that does not match gateway-recorded write digests | COMPILE refused — source sets are gateway-observed, never self-reported |
