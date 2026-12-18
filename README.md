@@ -47,7 +47,7 @@ The stated folder scope is spec text, a conformance suite, and platform adapters
 - These controls validate this reference implementation; they do not prove correspondence to a deployed runtime or qualify witness deployment.
 
 ```bash
-python -B conformance/suite.py   # T1–T14; exit 0 iff every test passes
+python -B conformance/suite.py   # T1–T17; exit 0 iff every test passes
 python -B -m unittest discover -s conformance -p 'test_*.py' -v
 ```
 
@@ -58,7 +58,7 @@ snapshot. Its rule mappings, matcher lists, policy ID, revision and digest are
 immutable. Editing the caller's original document cannot change a decision
 under an already recorded digest. A policy transition requires constructing a
 new `Policy` and replacing the gateway's policy explicitly; T9 exercises that
-transition. The snapshot unit tests and T1–T14 run in the repository's `verify`
+transition. The snapshot unit tests and T1–T17 run in the repository's `verify`
 CI job. These controls validate this reference implementation; they do not
 prove correspondence to a deployed runtime or qualify witness deployment.
 
@@ -76,7 +76,7 @@ prove correspondence to a deployed runtime or qualify witness deployment.
 
 ### Honest level
 
-**Conformance level claimed by this reference: none.** The gateway implements the C1–C2 controls (receipted recalls, deny-by-default gate, hard denies, tier honesty, tenant isolation) and the C4 review loop in software, and T1–T14 pass. But every level starts at C0, and C0 requires a **DSSE receipt** on every WRITE/INGEST. This reference emits UNSIGNED_HONEST, SHA3-256 hash-chained records with `signature: null`, so it does not meet C0. It therefore claims no level, rather than C0–C2. A deployment that seals these receipts as DSSE/ECDSA-P256 envelopes via [szl-receipt](https://github.com/szl-holdings/szl-receipt) could claim C2 once that is verified. Not implemented here: INGEST, ROUTE and SEAL operations (SPEC §6), and C3 witnesses.
+**Conformance level claimed by this reference: none.** The gateway implements the C1–C2 controls (receipted recalls, deny-by-default gate, hard denies, tier honesty, tenant isolation) and the C4 review loop in software, and T1–T17 pass. But every level starts at C0, and C0 requires a **DSSE receipt** on every WRITE/INGEST. This reference emits UNSIGNED_HONEST, SHA3-256 hash-chained records with `signature: null`, so it does not meet C0. It therefore claims no level, rather than C0–C2. A deployment that seals these receipts as DSSE/ECDSA-P256 envelopes via [szl-receipt](https://github.com/szl-holdings/szl-receipt) could claim C2 once that is verified. Implemented as of this revision: WRITE, RECALL, COMPILE (SPEC §6/§6.1), EXPIRE and the LEARNING review loop. Not implemented here: INGEST, ROUTE and SEAL operations (SPEC §6), and C3 witnesses.
 
 ## Test matrix (excerpt)
 
@@ -96,6 +96,9 @@ prove correspondence to a deployed runtime or qualify witness deployment.
 | T12 | Receipt lake fails to seal on LEARNING acceptance | Acceptance fails; candidate stays DISCOVERED_REVIEW_REQUIRED and never serves |
 | T13 | Receipt lake fails to seal on a re-WRITE of already-admitted content | Admitted memory and its bytes are left intact; only a new mutation is rolled back |
 | T14 | Receipt lake ends in a truncated or non-object record | Offline verifier reports the broken line (ok=false) instead of raising; count is UNAVAILABLE |
+| T15 | COMPILE with one unlabeled source | Output ceiling fails closed to the lattice TOP; never the lower label |
+| T16 | Purge tombstone on a COMPILE source leaf | Derived artifact EXPIRED with a receipt naming the invalidated COMPILE receipt; re-compilation emits a superseding receipt |
+| T17 | Agent-supplied source root that does not match gateway-recorded write digests | COMPILE refused — source sets are gateway-observed, never self-reported |
 
 ## Adapters
 

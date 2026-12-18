@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Memory Covenant conformance suite (T1-T14), v0.4-draft.
+"""Memory Covenant conformance suite (T1-T17), v0.4-draft.
 
 Stdlib only. Runs on a clean machine with no SZL services. Exit 0 iff
 every test passes. T7 verifies the full chain offline, exactly as a
@@ -8,7 +8,14 @@ commit contract: acceptance re-checks the current policy and the
 backing content, and nothing is ever admitted without a sealed
 receipt. T14 pins that a truncated or corrupt lake is reported, never
 raised: the offline verifier names the broken line and count() answers
-UNAVAILABLE (None).
+UNAVAILABLE (None). T15-T17 pin the COMPILE contract (SPEC 6/6.1):
+one unlabeled source fails the sensitivity ceiling closed to the
+lattice TOP (T15); a purge tombstone on a source leaf propagates — the
+derived artifact is EXPIRED with a receipt naming the invalidated
+COMPILE receipt, and a re-compilation over the remaining sources emits
+a superseding receipt (T16); an agent-supplied source Merkle root that
+does not match the gateway-observed digests is refused — source sets
+are gateway-observed, never self-reported (T17).
 """
 from __future__ import annotations
 
@@ -275,6 +282,84 @@ def t14_truncated_lake_reported_not_raised(tmp: str) -> str:
     return "truncated or non-object record -> verifier names the line; count is UNAVAILABLE; healthcheck unhealthy"
 
 
+def t15_compile_unlabeled_source_fails_closed_to_top(tmp: str) -> str:
+    gw = build(tmp)
+    a = gw.write(actor="agent-1", content="public measured fact", provenance=provenance("public measured fact"), purpose="support.customer_qa", sensitivity="INTERNAL")
+    b = gw.write(actor="agent-1", content="unlabeled measured fact", provenance=provenance("unlabeled measured fact"), purpose="support.customer_qa")
+    assert a.ok and b.ok, "both source writes must be admitted"
+    res = gw.compile(actor="agent-1", sources=[a.handle, b.handle], content="combined summary of both facts", purpose="support.customer_qa")
+    assert res.ok, "COMPILE over admitted sources with an allowing policy must be admitted"
+    receipt = res.receipt or {}
+    assert receipt["sensitivity_ceiling"] == "TOP", "one unlabeled source must fail the ceiling closed to lattice TOP, got %r" % receipt.get("sensitivity_ceiling")
+    assert receipt["lattice_version"], "the ceiling must name the versioned lattice"
+    assert receipt["lattice_digest"], "the lattice must be digest-committed in the receipt"
+    assert receipt["source_count"] == 2
+    # Contrast: a fully-labeled source set inherits the strict LUB, not TOP.
+    c = gw.write(actor="agent-1", content="internal fact two", provenance=provenance("internal fact two"), purpose="support.customer_qa", sensitivity="INTERNAL")
+    d = gw.write(actor="agent-1", content="public fact two", provenance=provenance("public fact two"), purpose="support.customer_qa", sensitivity="PUBLIC")
+    res2 = gw.compile(actor="agent-1", sources=[c.handle, d.handle], content="combined summary of labeled facts", purpose="support.customer_qa")
+    assert res2.ok
+    assert (res2.receipt or {})["sensitivity_ceiling"] == "INTERNAL", "the LUB of PUBLIC and INTERNAL is INTERNAL, not TOP"
+    return "one unlabeled source -> ceiling fails closed to TOP; fully-labeled set -> strict LUB"
+
+
+def t16_tombstone_propagation_and_superseding_receipt(tmp: str) -> str:
+    gw = build(tmp)
+    epoch = 9999999999
+    a = gw.write(actor="agent-1", content="source alpha", provenance=provenance("source alpha"), purpose="support.customer_qa", sensitivity="INTERNAL", retention_epoch=epoch)
+    b = gw.write(actor="agent-1", content="source beta", provenance=provenance("source beta"), purpose="support.customer_qa", sensitivity="PUBLIC", retention_epoch=epoch)
+    assert a.ok and b.ok
+    first = gw.compile(actor="agent-1", sources=[a.handle, b.handle], content="combined summary v1", purpose="support.customer_qa")
+    assert first.ok, "COMPILE must be admitted under the allowing policy"
+    invalidated = first.receipt["digest"]
+    # Retention ceiling binding: the derived artifact expires no later than any source.
+    assert first.receipt["retention_epoch"] == epoch, "the derived artifact must inherit the minimum source epoch"
+    served = gw.recall(actor="agent-1", query="combined", purpose="support.customer_qa")
+    assert served.ok, "the compiled artifact must serve before the tombstone"
+    # Purge tombstone on source leaf a.
+    exp = gw.expire(handle=a.handle, cause="purge tombstone")
+    assert exp.ok, "the source expiry must succeed"
+    assert "tombstone propagated" in exp.reason, "the propagation must be reported: " + exp.reason
+    # The derived artifact is expired with a receipt, never silently deleted.
+    after = gw.recall(actor="agent-1", query="combined", purpose="support.customer_qa")
+    assert not after.ok, "a compiled artifact whose source was tombstoned must not serve"
+    with open(gw.lake.path, "r", encoding="utf-8") as f:
+        records = [json.loads(line) for line in f if line.strip()]
+    propagation = [r for r in records if r.get("op") == "EXPIRE" and "tombstone propagation" in str(r.get("cause", ""))]
+    assert propagation, "the propagation must be receipted as an EXPIRE record"
+    assert propagation[0]["handle"] == first.handle, "the propagation receipt must name the derived artifact"
+    assert propagation[0]["invalidated_compile_receipt"] == invalidated, "the propagation receipt must name the invalidated COMPILE receipt"
+    # Re-compilation over the remaining non-tombstoned source emits a superseding receipt.
+    second = gw.compile(actor="agent-1", sources=[b.handle], content="combined summary v2", purpose="support.customer_qa", supersedes=invalidated)
+    assert second.ok, "re-compilation over the remaining source must be admitted"
+    assert second.receipt["supersedes"] == invalidated, "the superseding receipt must reference the invalidated one"
+    assert second.receipt["source_count"] == 1, "the re-compilation covers only the remaining source"
+    served2 = gw.recall(actor="agent-1", query="combined", purpose="support.customer_qa")
+    assert served2.ok, "the re-compiled artifact must serve"
+    ok, reason = ReceiptLake.verify_file(gw.lake.path)
+    assert ok, "the whole chain must still verify offline: " + reason
+    return "tombstone on a source -> derived artifact EXPIRED with receipt naming the invalidated COMPILE; re-compilation supersedes"
+
+
+def t17_agent_supplied_root_refused(tmp: str) -> str:
+    gw = build(tmp)
+    a = gw.write(actor="agent-1", content="trustworthy source", provenance=provenance("trustworthy source"), purpose="support.customer_qa", sensitivity="INTERNAL")
+    assert a.ok
+    forged_root = "deadbeef" * 8
+    res = gw.compile(actor="agent-1", sources=[a.handle], content="summary asserting a root the gateway never observed", purpose="support.customer_qa", source_merkle_root=forged_root)
+    assert not res.ok, "an agent-supplied root that does not match the gateway-observed digests must be refused"
+    assert res.state == "BLOCKED"
+    assert "recording independence" in res.reason, "the refusal must name the recording-independence rule: " + res.reason
+    assert res.receipt is not None, "refusals are receipted too"
+    assert (res.receipt or {}).get("op") == "COMPILE"
+    assert gw.memory.count() == 1, "the refused COMPILE must not store a derived artifact"
+    # The gateway-computed root over its own digests is the only accepted root.
+    honest = gw.compile(actor="agent-1", sources=[a.handle], content="summary over the observed source set", purpose="support.customer_qa")
+    assert honest.ok, "COMPILE without an agent-supplied root must proceed on gateway-observed digests"
+    assert honest.receipt["source_merkle_root"] and honest.receipt["source_merkle_root"] != forged_root
+    return "agent-supplied root mismatch -> COMPILE refused and receipted; gateway-observed root proceeds"
+
+
 TESTS = [
     ("T1", t1_hard_deny_fails_closed),
     ("T2", t2_chain_tamper_detected),
@@ -290,11 +375,14 @@ TESTS = [
     ("T12", t12_acceptance_atomic_under_lake_failure),
     ("T13", t13_failed_rewrite_keeps_admitted_memory),
     ("T14", t14_truncated_lake_reported_not_raised),
+    ("T15", t15_compile_unlabeled_source_fails_closed_to_top),
+    ("T16", t16_tombstone_propagation_and_superseding_receipt),
+    ("T17", t17_agent_supplied_root_refused),
 ]
 
 
 def main() -> int:
-    print("Memory Covenant conformance suite (v0.4-draft) — T1..T14")
+    print("Memory Covenant conformance suite (v0.4-draft) — T1..T17")
     failures = 0
     for label, fn in TESTS:
         with tempfile.TemporaryDirectory() as tmp:

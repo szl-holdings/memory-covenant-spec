@@ -5,10 +5,11 @@ no signature is ever fabricated; signed DSSE/ECDSA-P256 envelopes come
 from szl-receipt per governed-receipt-spec.
 """
 
-__version__ = "0.4.0a1"
+__version__ = "0.4.0a2"
 
 from .policy import Policy, PolicyVerdict, ALLOW, REVIEW_REQUIRED, HARD_DENY, DENY
 from .lake import ReceiptLake, canonical
+from .lattice import MAX_EPOCH, SensitivityLattice, merkle_root
 from .gateway import (
     CovenantGateway,
     OperationResult,
@@ -26,6 +27,9 @@ __all__ = [
     "DENY",
     "ReceiptLake",
     "canonical",
+    "MAX_EPOCH",
+    "SensitivityLattice",
+    "merkle_root",
     "CovenantGateway",
     "OperationResult",
     "Provenance",

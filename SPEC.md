@@ -143,7 +143,7 @@ See the repository README. Adopters climb levels; each is independently testable
 
 ## 10. Conformance test matrix
 
-T1–T14 are implemented by `conformance/suite.py` (stdlib only, runs on a clean machine):
+T1–T17 are implemented by `conformance/suite.py` (stdlib only, runs on a clean machine):
 
 | # | Test | Expected |
 | --- | --- | --- |
@@ -161,14 +161,9 @@ T1–T14 are implemented by `conformance/suite.py` (stdlib only, runs on a clean
 | T12 | Receipt lake fails to seal on LEARNING acceptance | Acceptance fails; candidate stays DISCOVERED_REVIEW_REQUIRED and never serves |
 | T13 | Receipt lake fails to seal on a re-WRITE of already-admitted content | Admitted memory and its bytes are left intact; only a new mutation is rolled back |
 | T14 | Receipt lake ends in a truncated or non-object record | Offline verifier reports the broken line (ok=false) instead of raising; count is UNAVAILABLE |
-
-Proposed additions for the next conformance release — **NOT implemented by `conformance/suite.py` in this draft; do not claim them**:
-
-| # | Test | Expected |
-| --- | --- | --- |
-| T15 (proposed) | COMPILE with one unlabeled source | Output ceiling fails closed to the lattice TOP; never the lower label |
-| T16 (proposed) | Purge tombstone on a COMPILE source leaf | COMPILE receipt invalidated; derived artifact EXPIRED with a receipt; re-compilation emits a superseding receipt |
-| T17 (proposed) | Agent-supplied source root that does not match gateway-recorded write digests | COMPILE refused — source sets are gateway-observed, never self-reported |
+| T15 | COMPILE with one unlabeled source | Output ceiling fails closed to the lattice TOP; never the lower label |
+| T16 | Purge tombstone on a COMPILE source leaf | COMPILE receipt invalidated; derived artifact EXPIRED with a receipt naming the invalidated COMPILE receipt; re-compilation emits a superseding receipt |
+| T17 | Agent-supplied source root that does not match gateway-recorded write digests | COMPILE refused — source sets are gateway-observed, never self-reported |
 
 ## 11. Adapter interface (reference sketch)
 
