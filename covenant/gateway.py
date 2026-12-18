@@ -1,7 +1,7 @@
 """Covenant Gateway — fail-closed enforcement over any memory plane (v0.4-draft).
 
-The Covenant is the gateway, not the store. Every WRITE, RECALL and EXPIRE
-crosses the policy gate and is sealed into a hash-chained receipt lake
+The Covenant is the gateway, not the store. Every WRITE, RECALL, COMPILE and
+EXPIRE crosses the policy gate and is sealed into a hash-chained receipt lake
 (UNSIGNED_HONEST here; DSSE/ECDSA-P256 via szl-receipt in production).
 Recalls return handles and digests, never unaudited text. Hard denies are
 absolute; approval can only accept DISCOVERED_REVIEW_REQUIRED candidates
@@ -20,13 +20,22 @@ Acceptance (LEARNING) is fail-closed: it re-verifies the backing content
 against the digest recorded at write time, evaluates its captured policy
 against the CURRENT content, and seals the Learning Receipt BEFORE moving
 the candidate into the admitted set.
+
+COMPILE (SPEC 6/6.1) is receipted lossy derivation: the source-set Merkle
+root is computed by the gateway from its own receipted write digests — the
+agent never supplies it — and the derived artifact inherits the least
+upper bound of its sources' sensitivity labels over a versioned lattice
+(unknown/unlabeled fails closed to TOP) plus the minimum source retention
+epoch. Expiring a source propagates: derived artifacts are EXPIRED with
+receipts naming the invalidated COMPILE receipt, never silently deleted.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .lake import ReceiptLake, sha3_256_hex
+from .lake import ReceiptLake, canonical, sha3_256_hex
+from .lattice import MAX_EPOCH, SensitivityLattice, merkle_root
 from .policy import ALLOW, DENY, HARD_DENY, REVIEW_REQUIRED, Policy
 
 
@@ -78,6 +87,9 @@ class CovenantGateway:
     meet C0 and claims no conformance level; see README "Honest level".
     clock: callable returning an ISO-8601 timestamp. The default is a
     fixed epoch for deterministic tests; pass a real clock in production.
+    lattice: versioned sensitivity-label lattice used by COMPILE ceiling
+    inheritance (SPEC 6.1). Defaults to PUBLIC < INTERNAL < CONFIDENTIAL
+    < TOP; any unknown or missing label fails closed to TOP.
     """
 
     def __init__(
@@ -87,11 +99,13 @@ class CovenantGateway:
         lake: ReceiptLake,
         level: str = "C2",
         clock: Optional[Callable[[], str]] = None,
+        lattice: Optional[SensitivityLattice] = None,
     ):
         self.memory = memory
         self.policy = policy
         self.lake = lake
         self.level = level
+        self.lattice = lattice or SensitivityLattice()
         self._clock = clock or (lambda: "1970-01-01T00:00:00Z")
         # Bookkeeping is tenant-scoped: content-addressed planes can hand the
         # same handle to different tenants, so (tenant, handle) - not the bare
@@ -135,10 +149,40 @@ class CovenantGateway:
         except Exception as exc:  # noqa: BLE001 - rollback must never mask the seal failure
             return "ROLLBACK_FAILED: %s" % exc
 
+    def _refusal_receipt(self, policy: Policy, op: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        """Seal a refusal receipt; refusals are receipted even under seal failure."""
+        try:
+            return self._receipt(policy, op, result=Lifecycle.BLOCKED, verdict=DENY, rule_id=None, **fields)
+        except Exception:  # noqa: BLE001 - the refusal stands even if it cannot be receipted
+            return None
+
     # -- operations --------------------------------------------------------
 
-    def write(self, *, actor: str, content: str, provenance: Provenance, purpose: str, tenant: str = "default") -> OperationResult:
+    def write(self, *, actor: str, content: str, provenance: Provenance, purpose: str, tenant: str = "default", sensitivity: Optional[str] = None, retention_epoch: int = MAX_EPOCH) -> OperationResult:
+        """Receipted WRITE; optional sensitivity label and retention epoch.
+
+        sensitivity: a label of the gateway's lattice (or None = unlabeled).
+        An unlabeled source is stored as it was given; the fail-closed
+        behavior appears at COMPILE, where the least upper bound over an
+        unlabeled source is the lattice TOP (SPEC 6.1.1).
+        retention_epoch: exact integer in [1, 2^53 - 1] (SPEC 6.2). Anything
+        else — bool, float, negative, non-finite, out of range — is refused
+        with a receipted BLOCKED; a clamped or fabricated epoch would be a
+        covenant violation.
+        """
         policy = self.policy
+        if type(retention_epoch) is not int or not (1 <= retention_epoch <= MAX_EPOCH):
+            receipt = self._refusal_receipt(
+                policy,
+                "WRITE",
+                actor=actor,
+                purpose=purpose,
+                tenant=tenant,
+                content_digest=sha3_256_hex(content),
+                provenance=self._honest_provenance(provenance),
+                refusal="retention_epoch violates strict integer bounds [1, 2^53-1]; write refused (fail closed)",
+            )
+            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="retention_epoch violates strict integer bounds; write refused (fail closed)")
         prov = self._honest_provenance(provenance)
         verdict = policy.evaluate(op="WRITE", purpose=purpose, tenant=tenant, content=content)
         content_digest = sha3_256_hex(content)
@@ -148,6 +192,8 @@ class CovenantGateway:
             "tenant": tenant,
             "content_digest": content_digest,
             "provenance": prov,
+            "sensitivity": sensitivity,
+            "retention_epoch": retention_epoch,
             "verdict": verdict.verdict,
             "rule_id": verdict.rule_id,
         }
@@ -188,7 +234,7 @@ class CovenantGateway:
                     Lifecycle.BLOCKED,
                     reason="receipt seal failed (%s); plane %s; memory not admitted" % (exc, rollback),
                 )
-            entry: Dict[str, Any] = {"tenant": tenant, "content_digest": content_digest}
+            entry: Dict[str, Any] = {"tenant": tenant, "content_digest": content_digest, "sensitivity": sensitivity, "retention_epoch": retention_epoch}
             if verdict.verdict == ALLOW:
                 self._admitted[(tenant, handle)] = entry
                 return OperationResult(True, Lifecycle.ADMITTED, handle=handle, receipt=receipt)
@@ -231,6 +277,128 @@ class CovenantGateway:
         ok = bool(returned) and verdict.verdict == ALLOW
         reason = "" if ok else ("denied: " + verdict.reason if verdict.verdict != ALLOW else "no admissible memories matched")
         return OperationResult(ok, "RETURNED" if ok else "ABSTAINED", receipt=receipt, reason=reason)
+
+    def compile(self, *, actor: str, sources: List[str], content: str, purpose: str, tenant: str = "default", source_merkle_root: Optional[str] = None, supersedes: Optional[str] = None) -> OperationResult:
+        """Receipted lossy derivation (COMPILE, SPEC 6/6.1).
+
+        Fail-closed contract:
+        1. The source set is GATEWAY-OBSERVED: every source must be an
+           admitted memory of *tenant* that this gateway receipted. The
+           Merkle root commits the gateway's own recorded digests in
+           sorted-handle order — the agent asserts handles only.
+        2. Recording independence (SPEC 6.1.4): an agent-supplied
+           source_merkle_root is never trusted; if present it must equal the
+           gateway-computed root or the COMPILE is refused.
+        3. Ceiling inheritance (SPEC 6.1.1): the derived artifact inherits
+           the least upper bound of its sources' labels over the versioned
+           lattice; unknown or unlabeled sources fail closed to TOP.
+        4. Retention ceiling binding (SPEC 6.1.2): the derived artifact's
+           retention epoch is the minimum among its sources.
+        5. Staged commit as WRITE: pre-flight, plane mutation, seal, roll
+           back on seal failure. Honest limits (SPEC 6.1.5): the receipt
+           commits WHICH sources contributed (membership), never that the
+           derivation is faithful to them.
+        supersedes: digest of an invalidated COMPILE receipt, recorded in
+        the new receipt when a tombstoned set is re-compiled.
+        """
+        policy = self.policy
+        ordered = sorted(set(sources))
+        if not ordered:
+            receipt = self._refusal_receipt(policy, "COMPILE", actor=actor, purpose=purpose, tenant=tenant, refusal="empty source set")
+            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="COMPILE over an empty source set refused")
+        source_metas: List[Dict[str, Any]] = []
+        for handle in ordered:
+            meta = self._admitted.get((tenant, handle))
+            if meta is None:
+                receipt = self._refusal_receipt(policy, "COMPILE", actor=actor, purpose=purpose, tenant=tenant, refused_source=handle, refusal="source not admitted for tenant; source sets are gateway-observed")
+                return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="source %s is not an admitted memory for tenant %s; COMPILE refused" % (handle, tenant))
+            source_metas.append(meta)
+        root = merkle_root([meta["content_digest"] for meta in source_metas])
+        if source_merkle_root is not None and source_merkle_root != root:
+            receipt = self._refusal_receipt(
+                policy,
+                "COMPILE",
+                actor=actor,
+                purpose=purpose,
+                tenant=tenant,
+                source_count=len(ordered),
+                refusal="agent-supplied source_merkle_root does not match gateway-observed digests; recording independence refuses it",
+            )
+            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="agent-supplied source_merkle_root does not match the gateway-observed source set; COMPILE refused (recording independence, SPEC 6.1.4)")
+        ceiling = self.lattice.lub([meta.get("sensitivity") for meta in source_metas])
+        retention_epoch = min(meta.get("retention_epoch", MAX_EPOCH) for meta in source_metas)
+        # Tombstone filter contents stay receipt-private (SPEC 6.1.5): only
+        # the digest is committed. In this reference no tombstones exist
+        # inside a live source set (expired sources leave bookkeeping), so
+        # the committed filter is the empty set.
+        tombstone_filter_digest = sha3_256_hex(canonical({"tombstoned": []}))
+        verdict = policy.evaluate(op="COMPILE", purpose=purpose, tenant=tenant, content=content)
+        content_digest = sha3_256_hex(content)
+        common: Dict[str, Any] = {
+            "actor": actor,
+            "purpose": purpose,
+            "tenant": tenant,
+            "sources": ordered,
+            "source_count": len(ordered),
+            "source_merkle_root": root,
+            "content_digest": content_digest,
+            "sensitivity_ceiling": ceiling,
+            "retention_epoch": retention_epoch,
+            "lattice_version": self.lattice.version,
+            "lattice_digest": self.lattice.digest,
+            "tombstone_filter_digest": tombstone_filter_digest,
+            "verdict": verdict.verdict,
+            "rule_id": verdict.rule_id,
+        }
+        if supersedes is not None:
+            common["supersedes"] = supersedes
+        if verdict.verdict == HARD_DENY:
+            try:
+                receipt = self._receipt(policy, "COMPILE", result=Lifecycle.BLOCKED, **common)
+            except Exception as exc:  # noqa: BLE001
+                return OperationResult(False, Lifecycle.BLOCKED, reason="receipt seal failed (%s); denial stands, no receipt sealed" % exc)
+            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="hard deny; approval cannot lift")
+        if verdict.verdict in (ALLOW, REVIEW_REQUIRED):
+            state = Lifecycle.ADMITTED if verdict.verdict == ALLOW else Lifecycle.DISCOVERED_REVIEW_REQUIRED
+            healthy, health_reason = self.lake.healthcheck()
+            if not healthy:
+                return OperationResult(
+                    False,
+                    Lifecycle.BLOCKED,
+                    reason="receipt lake unhealthy; refusing to admit compiled artifact without a sealable receipt: %s" % health_reason,
+                )
+            handle = self.memory.put(tenant, content)
+            already_tracked = (tenant, handle) in self._admitted or (tenant, handle) in self._candidates
+            try:
+                receipt = self._receipt(policy, "COMPILE", result=state, handle=handle, **common)
+            except Exception as exc:  # noqa: BLE001
+                if already_tracked:
+                    rollback = "left intact (handle already backs a receipted memory; nothing new to roll back)"
+                else:
+                    rollback = self._plane_remove(tenant, handle)
+                return OperationResult(
+                    False,
+                    Lifecycle.BLOCKED,
+                    reason="receipt seal failed (%s); plane %s; compiled artifact not admitted" % (exc, rollback),
+                )
+            entry: Dict[str, Any] = {
+                "tenant": tenant,
+                "content_digest": content_digest,
+                "sensitivity": ceiling,
+                "retention_epoch": retention_epoch,
+                "compiled_from": tuple(ordered),
+                "compile_receipt_digest": receipt["digest"],
+            }
+            if verdict.verdict == ALLOW:
+                self._admitted[(tenant, handle)] = entry
+                return OperationResult(True, Lifecycle.ADMITTED, handle=handle, receipt=receipt)
+            self._candidates[(tenant, handle)] = {**entry, "purpose": purpose, "actor": actor}
+            return OperationResult(False, Lifecycle.DISCOVERED_REVIEW_REQUIRED, handle=handle, receipt=receipt, reason=verdict.reason)
+        try:
+            receipt = self._receipt(policy, "COMPILE", result=Lifecycle.BLOCKED, **common)
+        except Exception as exc:  # noqa: BLE001
+            return OperationResult(False, Lifecycle.BLOCKED, reason="receipt seal failed (%s); denial stands, no receipt sealed" % exc)
+        return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason=verdict.reason)
 
     def accept(self, *, handle: str, reviewer: str, evidence: str, actor: str = "review-gate", tenant: str = "default") -> OperationResult:
         """Human-governed acceptance: DISCOVERED_REVIEW_REQUIRED -> ADMITTED.
@@ -335,4 +503,38 @@ class CovenantGateway:
             return OperationResult(False, Lifecycle.BLOCKED, reason="receipt seal failed (%s); memory not expired" % exc)
         self._admitted.pop((tenant, handle), None)
         self._candidates.pop((tenant, handle), None)
-        return OperationResult(True, Lifecycle.EXPIRED, handle=handle, receipt=receipt, reason=cause)
+        # Tombstone propagation (SPEC 6.1.3): expiring a source invalidates
+        # every COMPILE artifact derived from it. Each derived artifact is
+        # EXPIRED with its own receipt naming the invalidated COMPILE
+        # receipt - nothing is deleted without a trace. A propagation
+        # receipt that cannot be sealed is reported honestly and the
+        # artifact stays admitted (no silent deletion, no fake expiry).
+        propagated: List[str] = []
+        propagation_failures: List[str] = []
+        for key, dep in list(self._admitted.items()):
+            dep_tenant, dep_handle = key
+            if dep_tenant != tenant or handle not in (dep.get("compiled_from") or ()):
+                continue
+            try:
+                self._receipt(
+                    policy,
+                    "EXPIRE",
+                    handle=dep_handle,
+                    cause="tombstone propagation from source %s (%s)" % (handle, cause),
+                    actor=actor,
+                    content_digest=dep["content_digest"],
+                    propagated_from=handle,
+                    invalidated_compile_receipt=dep.get("compile_receipt_digest"),
+                    result=Lifecycle.EXPIRED,
+                )
+            except Exception as exc:  # noqa: BLE001 - honest failure, never a silent deletion
+                propagation_failures.append("%s (%s)" % (dep_handle, exc))
+                continue
+            self._admitted.pop(key, None)
+            propagated.append(dep_handle)
+        reason = cause
+        if propagated:
+            reason += "; tombstone propagated to %d compiled artifact(s): %s" % (len(propagated), ", ".join(propagated))
+        if propagation_failures:
+            reason += "; PROPAGATION_RECEIPT_FAILED (artifacts left admitted, no silent deletion): %s" % "; ".join(propagation_failures)
+        return OperationResult(True, Lifecycle.EXPIRED, handle=handle, receipt=receipt, reason=reason)
