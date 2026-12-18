@@ -75,11 +75,32 @@ stateDiagram-v2
 | **WRITE** | Agent proposes a memory | Actor identity, purpose, policy gate verdict, provenance (source + digest or UNAVAILABLE), tier, lifecycle result |
 | **RECALL** | Agent retrieves context | Query digest, policy verdict (tenant, purpose), returned handle digests — **recalls are receipted, not just writes** |
 | **INGEST** | Bulk/continuous acquisition | Same as WRITE per item + ingestion contract identity; review-gated at higher levels |
+| **COMPILE** | Lossy derivation — summarization, compaction, distillation, KV eviction — produces a new memory artifact from admitted sources | Source-set Merkle root (**gateway-observed**, §6.1), source count, output digest, inherited sensitivity ceiling, retention epoch, tombstone filter digest, superseded receipt digest (on re-compilation) |
 | **ROUTE** | Memory crosses a boundary (tenant, model, device) | Source and destination identities, both policy verdicts |
 | **EXPIRE** | Lifecycle removal | Original receipt digest, expiry cause (TTL / revision / policy) |
 | **SEAL** | Freeze for audit | Original receipt digest, sealing witness set |
 
 Every receipt is a DSSE envelope per governed-receipt-spec: canonical JSON payload, algorithm-declared digests, SHA3-256 hash chain over the lake, ECDSA-P256 signatures, cosign-compatible. Offline verification requires **no SZL software** — a dependency-free verifier is part of the open spec.
+
+### 6.1 COMPILE receipts — sensitivity ceilings and tombstone propagation
+
+Lossy derivation is where provenance dies: a summary matches no source verbatim, so nothing ties it back. The Covenant therefore receipts the derivation itself. A COMPILE operation:
+
+1. **Ceiling inheritance (MEASURED, not asserted).** The output artifact's sensitivity ceiling is the least upper bound of every contributing source's ceiling, computed over a **versioned label lattice** that MUST declare a unique TOP label. An unknown or unmapped ceiling fails closed to TOP. The lattice version and digest are receipt fields.
+2. **Retention ceiling binding.** The output's retention epoch MUST NOT exceed the minimum epoch among contributing sources.
+3. **Tombstone propagation.** A purge tombstone on any source leaf invalidates the COMPILE receipt: the derived artifact is EXPIRED with a receipt, and any re-compilation over the remaining non-tombstoned leaves emits a **superseding** COMPILE receipt referencing the invalidated one. Nothing is deleted without a trace.
+4. **Gateway-observed source sets (recording independence).** The source-set Merkle root is computed by the Covenant Gateway from its own receipted write digests — **the agent never supplies it**. A root that does not match the gateway's recorded writes is refused. At C3, the sealing witness must hold **independently verifiable append-only evidence** of the source set; co-signing an agent's bare assertion is not recording independence.
+5. **Honest limits.** A Merkle root binds *which* sources contributed, not that the summary is faithful to them. Fidelity is a review property: at C4, COMPILE outputs land in DISCOVERED_REVIEW_REQUIRED exactly like discovered candidates, and **no COMPILE receipt is a fidelity claim**. The tombstone filter is committed by digest only; filter contents (which may encode corpus metadata) are never published in receipts.
+
+### 6.2 Verifier hardening invariants
+
+Offline verifiers MUST fail closed on all of the following:
+
+- **Duplicate-key rejection.** A receipt envelope with duplicate members is rejected at parse time, so a lower ceiling cannot overwrite a higher one during deserialization.
+- **Strict integer bounds.** Counts and epochs are exact JSON integers in [1, 2^53 − 1]; booleans, floats, negatives, and non-finite constants (NaN, Infinity) are rejected.
+- **Lattice fail-closed.** An unknown ceiling identifier fails closed to the lattice's TOP; the lattice is versioned and digest-committed in the receipt.
+- **Canonical pre-images.** Externally cited receipts are verified over JCS (RFC 8785) canonical bytes; the Covenant's own DSSE envelopes follow governed-receipt-spec.
+- **Explicit verification clock.** Signed receipts carry `iat`/`exp`; offline verification evaluates against a stated verification time and **fails closed if the validity window cannot be evaluated** — no wall-clock trust.
 
 ## 7. The write/recall flow
 
@@ -141,6 +162,14 @@ T1–T14 are implemented by `conformance/suite.py` (stdlib only, runs on a clean
 | T13 | Receipt lake fails to seal on a re-WRITE of already-admitted content | Admitted memory and its bytes are left intact; only a new mutation is rolled back |
 | T14 | Receipt lake ends in a truncated or non-object record | Offline verifier reports the broken line (ok=false) instead of raising; count is UNAVAILABLE |
 
+Proposed additions for the next conformance release — **NOT implemented by `conformance/suite.py` in this draft; do not claim them**:
+
+| # | Test | Expected |
+| --- | --- | --- |
+| T15 (proposed) | COMPILE with one unlabeled source | Output ceiling fails closed to the lattice TOP; never the lower label |
+| T16 (proposed) | Purge tombstone on a COMPILE source leaf | COMPILE receipt invalidated; derived artifact EXPIRED with a receipt; re-compilation emits a superseding receipt |
+| T17 (proposed) | Agent-supplied source root that does not match gateway-recorded write digests | COMPILE refused — source sets are gateway-observed, never self-reported |
+
 ## 11. Adapter interface (reference sketch)
 
 ```python
@@ -164,7 +193,11 @@ handles = gw.recall(actor=agent_id, query=q,
 
 ## 12. Relationship to emerging standards
 
-The Covenant is the **memory-plane realization** of what current standards drafts describe informationally: [Governance Audit Record (GAR) for Agentic AI](https://datatracker.ietf.org/doc/html/draft-sato-soos-gar-08) defines the audit record (SCITT-based as of draft -08); [Agent Audit Trail](https://datatracker.ietf.org/doc/html/draft-sharif-agent-audit-trail/) defines a logging format; [Rule Provenance](https://datatracker.ietf.org/doc/html/draft-piehl-agent-rule-provenance-00) covers policy-rule lineage. Newer drafts move in the same direction: [Agent Delegation Receipts](https://datatracker.ietf.org/doc/html/draft-nelson-agent-delegation-receipts-11) (October 2026) defines a signed record of what a human principal authorized an agent to do — scopes, hard boundaries, a validity window, and a digest of the stated instructions — in a JWS profile over JCS-canonicalized JSON, or COSE_Sign1 for constrained environments; [Agent Audit Record](https://datatracker.ietf.org/doc/html/draft-gilda-audit-agent-audit-record-01) (October 2026) defines the audit record as one in-toto predicate type inside a DSSE envelope, carrying the authorization decision and its observed effect with a derived agreement between them, recomputable by a party that trusts neither the agent nor its operator. Adjacent work-in-progress (draft-liu-agent-operation-authorization, draft-mishra-oauth-agent-grants) is noted informationally; neither was reviewed for this spec. All of these become cryptographically enforceable when their records are DSSE envelopes in a hash-chained lake — which governed-receipt-spec already provides. The Covenant adds what none of them touch: **memory itself as the governed object**.
+The Covenant is the **memory-plane realization** of what current standards drafts describe informationally: [Governance Audit Record (GAR) for Agentic AI](https://datatracker.ietf.org/doc/html/draft-sato-soos-gar-08) defines the audit record (SCITT-based as of draft -08); [Agent Audit Trail](https://datatracker.ietf.org/doc/html/draft-sharif-agent-audit-trail/) defines a logging format; [Rule Provenance](https://datatracker.ietf.org/doc/html/draft-piehl-agent-rule-provenance-00) covers policy-rule lineage. Newer drafts move in the same direction: [Agent Delegation Receipts](https://datatracker.ietf.org/doc/html/draft-nelson-agent-delegation-receipts-11) (October 2026) defines a signed record of what a human principal authorized an agent to do — scopes, hard boundaries, a validity window, and a digest of the stated instructions — in a JWS profile over JCS-canonicalized JSON, or COSE_Sign1 for constrained environments; [Agent Audit Record](https://datatracker.ietf.org/doc/html/draft-gilda-audit-agent-audit-record-01) (October 2026) defines the audit record as one in-toto predicate type inside a DSSE envelope, carrying the authorization decision and its observed effect with a derived agreement between them, recomputable by a party that trusts neither the agent nor its operator. Adjacent work-in-progress (draft-liu-agent-operation-authorization, draft-mishra-oauth-agent-grants) is noted informationally; neither was reviewed for this spec.
+
+The closest prior work on memory itself is now [Ephemeral Context Compaction Receipts (ECCR)](https://datatracker.ietf.org/doc/html/draft-durga-agent-ephemeral-lineage-01) (November 2026). It is cited here as prior work only; it is an individual submission in progress, and no endorsement of, by, or alignment with the IETF, its author, or its employer is implied or claimed. ECCR cryptographically receipts the **compaction boundary only**, with least-upper-bound sensitivity-label inheritance, retention-epoch binding, and tombstone propagation. The Covenant differs from it in three normative ways: receipts cover **every** memory operation (§6), not compaction alone; source sets are **gateway-observed, never agent-self-reported** (§6.1); and inherited ceilings are **enforced by the policy gate at recall time**, not merely recorded. §6.1 and §6.2 absorb its verifier invariants into the Covenant's fail-closed machinery, with the corrections that the label lattice is versioned with a declared TOP, that filter contents stay receipt-private, and that witness independence requires verifiable evidence rather than co-signed assertions.
+
+All of these become cryptographically enforceable when their records are DSSE envelopes in a hash-chained lake — which governed-receipt-spec already provides. The Covenant adds what none of them touch: **memory itself as the governed object**.
 
 ## 13. Spec governance
 
