@@ -26,8 +26,15 @@ root is computed by the gateway from its own receipted write digests — the
 agent never supplies it — and the derived artifact inherits the least
 upper bound of its sources' sensitivity labels over a versioned lattice
 (unknown/unlabeled fails closed to TOP) plus the minimum source retention
-epoch. Expiring a source propagates: derived artifacts are EXPIRED with
-receipts naming the invalidated COMPILE receipt, never silently deleted.
+epoch. Expiring a source propagates through every generation: derived
+artifacts are EXPIRED with receipts naming the invalidated COMPILE receipt.
+
+EXPIRED is terminal. The digest of expired content is tombstoned per tenant,
+its bytes are removed from the plane, and a replayed WRITE of it is refused.
+A gateway opened on an existing lake rebuilds admissions, candidates and
+tombstones from the verified chain, so a restart neither forgets admitted
+memory nor revives revoked memory. The chain is unsigned here: rebuilding
+trusts whoever can write the lake file.
 """
 from __future__ import annotations
 
@@ -112,8 +119,181 @@ class CovenantGateway:
         # handle - identifies an admission or candidate.
         self._admitted: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._candidates: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # (tenant, content digest) -> how it was tombstoned.
+        self._tombstones: Dict[Tuple[str, str], str] = {}
+        # (tenant, content digest) -> handles holding it. A plane may return a
+        # new handle for every put, so one text can live under several.
+        self._handles: Dict[Tuple[str, str], set] = {}
+        self._restore_error = self._restore()
 
     # -- internals ---------------------------------------------------------
+
+    def _restore(self) -> str:
+        """Rebuild state from the lake. Returns why it could not, or ""."""
+        if not self.lake.count():
+            return "" if self.lake.count() == 0 else "lake unparseable"
+        ok, reason = self.lake.verify()
+        if not ok:
+            return reason
+        for record in self.lake._read_all():
+            if record.get("schema") == "memory-covenant/v0.4-draft":
+                self._replay(record)
+        return ""
+
+    def _replay(self, record: Dict[str, Any]) -> None:
+        op, result, handle = record.get("op"), record.get("result"), record.get("handle")
+        if handle is None:
+            return
+        named = "tenant" in record
+        if named:
+            tenants = [record["tenant"]]
+        else:
+            # Receipts written before EXPIRE and LEARNING named their tenant. An
+            # expiry applies to every tenant holding the handle (fail closed);
+            # an acceptance applies only when a single tenant could be meant.
+            tracked = [*self._admitted, *self._candidates]
+            tenants = sorted({tenant for tenant, known in tracked if known == handle})
+        for tenant in tenants:
+            key = (tenant, handle)
+            if op in ("WRITE", "COMPILE") and result in (Lifecycle.ADMITTED, Lifecycle.DISCOVERED_REVIEW_REQUIRED):
+                mark = self._tombstones.get((tenant, record["content_digest"]))
+                if mark == "EXPIRED" or (mark and op == "WRITE"):
+                    continue  # an older gateway accepted a replay of expired content
+                entry: Dict[str, Any] = {
+                    "tenant": tenant,
+                    "content_digest": record["content_digest"],
+                    "sensitivity": record.get("sensitivity_ceiling" if op == "COMPILE" else "sensitivity"),
+                    "retention_epoch": record.get("retention_epoch", MAX_EPOCH),
+                }
+                if op == "COMPILE":
+                    entry["compiled_from"] = tuple(record["sources"])
+                    entry["compile_receipt_digest"] = record["digest"]
+                if result == Lifecycle.ADMITTED:
+                    self._admit(key, entry)
+                    continue
+                if op == "WRITE":
+                    entry["provenance"] = record.get("provenance")
+                self._propose(key, {**entry, "purpose": record.get("purpose", ""), "actor": record.get("actor")})
+            elif op == "EXPIRE" and result == Lifecycle.EXPIRED:
+                if record.get("scope") == "CANDIDATE":
+                    self._drop(self._candidates, key)
+                else:
+                    self._tombstone(key, record["content_digest"], propagated="propagated_from" in record)
+            elif op == "LEARNING" and result == Lifecycle.BLOCKED:
+                self._drop(self._candidates, key)
+            elif op == "LEARNING" and result == Lifecycle.ADMITTED and (named or len(tenants) == 1):
+                candidate = self._candidates.get(key)
+                if candidate is not None:
+                    self._admit(key, candidate)
+                    self._drop(self._candidates, key)
+
+    def _merge(self, key: Tuple[str, str], entry: Dict[str, Any], *, admitting: bool) -> Dict[str, Any]:
+        """Combine an entry with what the tenant already holds for the same text.
+
+        The label is never lowered and retention never extended. Lineage: text
+        that was first admitted by its own WRITE is independent, and a later
+        COMPILE of the same text does not make it depend on that compile's
+        sources. Text first seen as a compiled artifact stays derived, so
+        writing it again cannot detach it from a source that is later expired. A
+        pending candidate keeps its own lineage, so expiry can withdraw it alone.
+        """
+        tenant, handle = key
+        derived = bool(entry.get("compiled_from"))
+        sources = set(entry.get("compiled_from") or ())
+        labels = [entry.get("sensitivity")]
+        retention = [entry.get("retention_epoch", MAX_EPOCH)]
+        receipt = entry.get("compile_receipt_digest")
+        independent = False
+        for peer in sorted(self._handles.get((tenant, entry["content_digest"]), ())):
+            for book in (self._admitted, self._candidates):
+                held = book.get((tenant, peer))
+                if held is None:
+                    continue
+                labels.append(held.get("sensitivity"))
+                retention.append(held.get("retention_epoch", MAX_EPOCH))
+                if peer != handle and derived:
+                    continue
+                if book is self._admitted and not held.get("compiled_from"):
+                    independent = True
+                sources |= set(held.get("compiled_from") or ())
+                receipt = receipt or held.get("compile_receipt_digest")
+        merged = {k: v for k, v in entry.items() if k not in ("compiled_from", "compile_receipt_digest")}
+        if any(label != labels[0] for label in labels):
+            merged["sensitivity"] = self.lattice.lub(labels)
+        merged["retention_epoch"] = min(retention)
+        if sources and not (independent and admitting):
+            merged["compiled_from"] = tuple(sorted(sources))
+            merged["compile_receipt_digest"] = receipt
+        return merged
+
+    def _store(self, book: Dict[Tuple[str, str], Dict[str, Any]], key: Tuple[str, str], entry: Dict[str, Any]) -> None:
+        mark = (key[0], entry["content_digest"])
+        # Only a new derivation over live sources reaches here with a mark.
+        self._tombstones.pop(mark, None)
+        self._handles.setdefault(mark, set()).add(key[1])
+        book[key] = entry
+
+    def _admit(self, key: Tuple[str, str], entry: Dict[str, Any]) -> None:
+        kept = {k: v for k, v in entry.items() if k not in ("purpose", "actor", "provenance")}
+        self._store(self._admitted, key, self._merge(key, kept, admitting=True))
+
+    def _propose(self, key: Tuple[str, str], entry: Dict[str, Any]) -> None:
+        self._store(self._candidates, key, self._merge(key, entry, admitting=False))
+
+    def _drop(self, book: Dict[Tuple[str, str], Dict[str, Any]], key: Tuple[str, str]) -> None:
+        entry = book.pop(key, None)
+        if entry is not None and key not in self._admitted and key not in self._candidates:
+            mark = (key[0], entry["content_digest"])
+            handles = self._handles.get(mark, set())
+            handles.discard(key[1])
+            if not handles:
+                self._handles.pop(mark, None)
+
+    def _tombstone(self, key: Tuple[str, str], content_digest: str, *, propagated: bool) -> None:
+        self._drop(self._admitted, key)
+        self._drop(self._candidates, key)
+        mark = (key[0], content_digest)
+        if not propagated:
+            self._tombstones[mark] = "EXPIRED"
+        elif not any((key[0], handle) in self._admitted for handle in self._handles.get(mark, ())):
+            self._tombstones.setdefault(mark, "PROPAGATED")
+
+    def _live(self, tenant: str, entry: Dict[str, Any], known: Optional[set] = None) -> bool:
+        """True when neither this text nor any ancestor has been expired.
+
+        *known* carries handles already proven live, so one recall over many
+        artifacts with shared ancestors visits each ancestor once.
+        """
+        known = set() if known is None else known
+        if self._tombstones.get((tenant, entry["content_digest"])) == "EXPIRED":
+            return False
+        visited: set = set()
+        stack = list(entry.get("compiled_from") or ())
+        while stack:
+            source = stack.pop()
+            if source in visited or source in known:
+                continue
+            visited.add(source)
+            meta = self._admitted.get((tenant, source))
+            if meta is None or self._tombstones.get((tenant, meta["content_digest"])) == "EXPIRED":
+                return False
+            stack.extend(meta.get("compiled_from") or ())
+        known |= visited
+        return True
+
+    def _ancestor_digests(self, tenant: str, handles: List[str]) -> set:
+        found, queue = set(), list(handles)
+        while queue:
+            meta = self._admitted.get((tenant, queue.pop()))
+            if meta is not None and meta["content_digest"] not in found:
+                found.add(meta["content_digest"])
+                queue.extend(meta.get("compiled_from") or ())
+        return found
+
+    def _ready(self) -> Tuple[bool, str]:
+        if self._restore_error:
+            return False, "state could not be rebuilt from the lake (%s)" % self._restore_error
+        return self.lake.healthcheck()
 
     def _receipt(self, policy: Policy, op: str, **fields: Any) -> Dict[str, Any]:
         record: Dict[str, Any] = {
@@ -186,6 +366,10 @@ class CovenantGateway:
         prov = self._honest_provenance(provenance)
         verdict = policy.evaluate(op="WRITE", purpose=purpose, tenant=tenant, content=content)
         content_digest = sha3_256_hex(content)
+        if verdict.verdict != HARD_DENY and (tenant, content_digest) in self._tombstones:
+            refusal = "content was expired for this tenant; EXPIRED is terminal and a replayed WRITE cannot restore it"
+            receipt = self._refusal_receipt(policy, "WRITE", actor=actor, purpose=purpose, tenant=tenant, content_digest=content_digest, provenance=prov, refusal=refusal)
+            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason=refusal)
         common = {
             "actor": actor,
             "purpose": purpose,
@@ -207,7 +391,7 @@ class CovenantGateway:
             state = Lifecycle.ADMITTED if verdict.verdict == ALLOW else Lifecycle.DISCOVERED_REVIEW_REQUIRED
             # Staged commit: (1) pre-flight lake health, (2) plane mutation,
             # (3) receipt seal, (4) bookkeeping. Roll back (2) if (3) fails.
-            healthy, health_reason = self.lake.healthcheck()
+            healthy, health_reason = self._ready()
             if not healthy:
                 return OperationResult(
                     False,
@@ -236,9 +420,9 @@ class CovenantGateway:
                 )
             entry: Dict[str, Any] = {"tenant": tenant, "content_digest": content_digest, "sensitivity": sensitivity, "retention_epoch": retention_epoch}
             if verdict.verdict == ALLOW:
-                self._admitted[(tenant, handle)] = entry
+                self._admit((tenant, handle), entry)
                 return OperationResult(True, Lifecycle.ADMITTED, handle=handle, receipt=receipt)
-            self._candidates[(tenant, handle)] = {**entry, "provenance": prov, "purpose": purpose, "actor": actor}
+            self._propose((tenant, handle), {**entry, "provenance": prov, "purpose": purpose, "actor": actor})
             return OperationResult(False, Lifecycle.DISCOVERED_REVIEW_REQUIRED, handle=handle, receipt=receipt, reason=verdict.reason)
         try:
             receipt = self._receipt(policy, "WRITE", result=Lifecycle.BLOCKED, **common)
@@ -253,12 +437,22 @@ class CovenantGateway:
         # unaudited.
         verdict = policy.evaluate(op="RECALL", purpose=purpose, tenant=tenant, content=query)
         returned: List[Dict[str, Any]] = []
+        withheld: List[Dict[str, Any]] = []
+        known_live: set = set()
         if verdict.verdict == ALLOW:
             for handle in self.memory.search(tenant, query):
                 meta = self._admitted.get((tenant, handle))
                 if meta is None:
                     continue  # candidates and foreign-tenant items are never recalled
-                returned.append({"handle": handle, "digest": meta["content_digest"]})
+                content = self.memory.get(tenant, handle)
+                if not content or sha3_256_hex(content) != meta["content_digest"]:
+                    withheld.append({"handle": handle, "cause": "CONTENT_DIGEST_MISMATCH"})
+                elif not self._live(tenant, meta, known_live):
+                    withheld.append({"handle": handle, "cause": "SOURCE_EXPIRED"})
+                elif policy.evaluate(op="RECALL", purpose=purpose, tenant=tenant, content=content).verdict == HARD_DENY:
+                    withheld.append({"handle": handle, "cause": "HARD_DENIED_BY_CURRENT_POLICY"})
+                else:
+                    returned.append({"handle": handle, "digest": meta["content_digest"]})
         try:
             receipt = self._receipt(
                 policy,
@@ -271,6 +465,7 @@ class CovenantGateway:
                 rule_id=verdict.rule_id,
                 result="RETURNED" if returned else "ABSTAINED",
                 returned=returned,
+                withheld=withheld,
             )
         except Exception as exc:  # noqa: BLE001 - fail closed: no receipt, no return
             return OperationResult(False, "ABSTAINED", reason="receipt seal failed (%s); recall refused (fail-closed)" % exc)
@@ -307,9 +502,10 @@ class CovenantGateway:
             receipt = self._refusal_receipt(policy, "COMPILE", actor=actor, purpose=purpose, tenant=tenant, refusal="empty source set")
             return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="COMPILE over an empty source set refused")
         source_metas: List[Dict[str, Any]] = []
+        known_live: set = set()
         for handle in ordered:
             meta = self._admitted.get((tenant, handle))
-            if meta is None:
+            if meta is None or not self._live(tenant, meta, known_live):
                 receipt = self._refusal_receipt(policy, "COMPILE", actor=actor, purpose=purpose, tenant=tenant, refused_source=handle, refusal="source not admitted for tenant; source sets are gateway-observed")
                 return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="source %s is not an admitted memory for tenant %s; COMPILE refused" % (handle, tenant))
             source_metas.append(meta)
@@ -334,6 +530,14 @@ class CovenantGateway:
         tombstone_filter_digest = sha3_256_hex(canonical({"tombstoned": []}))
         verdict = policy.evaluate(op="COMPILE", purpose=purpose, tenant=tenant, content=content)
         content_digest = sha3_256_hex(content)
+        refusal = ""
+        if self._tombstones.get((tenant, content_digest)) == "EXPIRED":
+            refusal = "output is content that was expired for this tenant; COMPILE cannot restore it"
+        elif content_digest in self._ancestor_digests(tenant, ordered):
+            refusal = "output equals one of its own sources; that is not a derivation"
+        if refusal and verdict.verdict != HARD_DENY:
+            receipt = self._refusal_receipt(policy, "COMPILE", actor=actor, purpose=purpose, tenant=tenant, content_digest=content_digest, refusal=refusal)
+            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason=refusal)
         common: Dict[str, Any] = {
             "actor": actor,
             "purpose": purpose,
@@ -360,7 +564,7 @@ class CovenantGateway:
             return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="hard deny; approval cannot lift")
         if verdict.verdict in (ALLOW, REVIEW_REQUIRED):
             state = Lifecycle.ADMITTED if verdict.verdict == ALLOW else Lifecycle.DISCOVERED_REVIEW_REQUIRED
-            healthy, health_reason = self.lake.healthcheck()
+            healthy, health_reason = self._ready()
             if not healthy:
                 return OperationResult(
                     False,
@@ -390,15 +594,29 @@ class CovenantGateway:
                 "compile_receipt_digest": receipt["digest"],
             }
             if verdict.verdict == ALLOW:
-                self._admitted[(tenant, handle)] = entry
+                self._admit((tenant, handle), entry)
                 return OperationResult(True, Lifecycle.ADMITTED, handle=handle, receipt=receipt)
-            self._candidates[(tenant, handle)] = {**entry, "purpose": purpose, "actor": actor}
+            self._propose((tenant, handle), {**entry, "purpose": purpose, "actor": actor})
             return OperationResult(False, Lifecycle.DISCOVERED_REVIEW_REQUIRED, handle=handle, receipt=receipt, reason=verdict.reason)
         try:
             receipt = self._receipt(policy, "COMPILE", result=Lifecycle.BLOCKED, **common)
         except Exception as exc:  # noqa: BLE001
             return OperationResult(False, Lifecycle.BLOCKED, reason="receipt seal failed (%s); denial stands, no receipt sealed" % exc)
         return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason=verdict.reason)
+
+    def _demote(self, policy: Policy, handle: str, tenant: str, reviewer: str, why: str, **fields: Any) -> OperationResult:
+        """Refuse an acceptance and drop the candidate once that is on record.
+
+        Without a sealed receipt a restart would bring the candidate back, so it
+        is kept and the reason says so. Every later acceptance rechecks it.
+        """
+        body: Dict[str, Any] = {"verdict": DENY, "rule_id": None, **fields}
+        try:
+            receipt = self._receipt(policy, "LEARNING", handle=handle, tenant=tenant, reviewer=reviewer, result=Lifecycle.BLOCKED, **body)
+        except Exception as exc:  # noqa: BLE001 - the refusal stands even if it cannot be receipted
+            return OperationResult(False, Lifecycle.BLOCKED, reason="%s; acceptance refused, demotion not recorded (%s) so the candidate stays under review" % (why, exc))
+        self._drop(self._candidates, (tenant, handle))
+        return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="%s; acceptance refused and candidate demoted" % why)
 
     def accept(self, *, handle: str, reviewer: str, evidence: str, actor: str = "review-gate", tenant: str = "default") -> OperationResult:
         """Human-governed acceptance: DISCOVERED_REVIEW_REQUIRED -> ADMITTED.
@@ -423,7 +641,7 @@ class CovenantGateway:
         entry = self._candidates.get((tenant, handle))
         if entry is None:
             try:
-                receipt = self._receipt(policy, "LEARNING", handle=handle, reviewer=reviewer, result=Lifecycle.BLOCKED, verdict=DENY, rule_id=None)
+                receipt = self._receipt(policy, "LEARNING", handle=handle, tenant=tenant, reviewer=reviewer, result=Lifecycle.BLOCKED, verdict=DENY, rule_id=None)
             except Exception as exc:  # noqa: BLE001
                 return OperationResult(False, Lifecycle.BLOCKED, reason="receipt seal failed (%s); acceptance refused" % exc)
             return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="no review-required candidate under this handle for tenant %s" % tenant)
@@ -433,35 +651,23 @@ class CovenantGateway:
         # (2) backing content must exist and match the write-time digest.
         content = self.memory.get(tenant, handle)
         if not content:
-            del self._candidates[(tenant, handle)]  # integrity broken: demote, never admit
-            try:
-                receipt = self._receipt(policy, "LEARNING", handle=handle, reviewer=reviewer, result=Lifecycle.BLOCKED, verdict=DENY, rule_id=None, refusal="backing content missing from plane")
-            except Exception:  # noqa: BLE001 - the refusal stands even if it cannot be receipted
-                receipt = None
-            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="backing content missing from plane; acceptance refused and candidate demoted")
+            return self._demote(policy, handle, tenant, reviewer, "backing content missing from plane", refusal="backing content missing from plane")
         if sha3_256_hex(content) != entry["content_digest"]:
-            del self._candidates[(tenant, handle)]  # integrity broken: demote, never admit
-            try:
-                receipt = self._receipt(policy, "LEARNING", handle=handle, reviewer=reviewer, result=Lifecycle.BLOCKED, verdict=DENY, rule_id=None, refusal="backing content altered since write; digest mismatch")
-            except Exception:  # noqa: BLE001
-                receipt = None
-            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="backing content altered since write; acceptance refused and candidate demoted")
+            return self._demote(policy, handle, tenant, reviewer, "backing content altered since write", refusal="backing content altered since write; digest mismatch")
+
+        if not self._live(tenant, entry):
+            return self._demote(policy, handle, tenant, reviewer, "this content or one of its sources has expired", refusal="content or source expired")
 
         # (3) Evaluate this operation's captured policy against current content.
         verdict = policy.evaluate(op="WRITE", purpose=entry.get("purpose", ""), tenant=tenant, content=content)
         if verdict.verdict == HARD_DENY:
-            del self._candidates[(tenant, handle)]  # demoted: a hard deny is absolute
-            try:
-                receipt = self._receipt(policy, "LEARNING", handle=handle, reviewer=reviewer, result=Lifecycle.BLOCKED, verdict=HARD_DENY, rule_id=verdict.rule_id, policy_recheck=True)
-            except Exception:  # noqa: BLE001
-                receipt = None
-            return OperationResult(False, Lifecycle.BLOCKED, receipt=receipt, reason="current policy hard-denies this content; acceptance refused and candidate demoted")
+            return self._demote(policy, handle, tenant, reviewer, "current policy hard-denies this content", verdict=HARD_DENY, rule_id=verdict.rule_id, policy_recheck=True)
         if verdict.verdict == DENY:
             # The candidate stays DISCOVERED_REVIEW_REQUIRED. Reporting BLOCKED here
             # would record a BLOCKED->ADMITTED transition in the lake if a later
             # acceptance succeeds, which the lifecycle forbids.
             try:
-                receipt = self._receipt(policy, "LEARNING", handle=handle, reviewer=reviewer, result=Lifecycle.DISCOVERED_REVIEW_REQUIRED, verdict=DENY, rule_id=None, policy_recheck=True)
+                receipt = self._receipt(policy, "LEARNING", handle=handle, tenant=tenant, reviewer=reviewer, result=Lifecycle.DISCOVERED_REVIEW_REQUIRED, verdict=DENY, rule_id=None, policy_recheck=True)
             except Exception:  # noqa: BLE001
                 receipt = None
             return OperationResult(False, Lifecycle.DISCOVERED_REVIEW_REQUIRED, handle=handle, receipt=receipt, reason="current policy no longer admits this content; acceptance refused, candidate kept for review")
@@ -472,6 +678,7 @@ class CovenantGateway:
                 policy,
                 "LEARNING",
                 handle=handle,
+                tenant=tenant,
                 reviewer=reviewer,
                 evidence_digest=sha3_256_hex(evidence),
                 result=Lifecycle.ADMITTED,
@@ -487,54 +694,109 @@ class CovenantGateway:
                 Lifecycle.DISCOVERED_REVIEW_REQUIRED,
                 reason="receipt seal failed (%s); candidate remains DISCOVERED_REVIEW_REQUIRED" % exc,
             )
-        self._admitted[(tenant, handle)] = {"tenant": tenant, "content_digest": entry["content_digest"]}
-        del self._candidates[(tenant, handle)]
+        self._admit((tenant, handle), entry)
+        self._drop(self._candidates, (tenant, handle))
         return OperationResult(True, Lifecycle.ADMITTED, handle=handle, receipt=receipt, reason="learning receipt sealed")
 
+    def _erase(self, tenant: str, handle: str) -> str:
+        """Remove expired bytes from the plane; returns a problem or ""."""
+        remover = getattr(self.memory, "remove", None)
+        if remover is None:
+            return "%s: plane exposes no remove()" % handle
+        try:
+            remover(tenant, handle)
+        except Exception as exc:  # noqa: BLE001 - the expiry stands; report the bytes honestly
+            return "%s: %s" % (handle, exc)
+        return ""
+
+    def _descendants(self, tenant: str, roots: set) -> List[Tuple[str, bool, Dict[str, Any]]]:
+        """Everything compiled, at any depth, from *roots*.
+
+        Yields (handle, candidate_only, entry). candidate_only means the pending
+        candidate depends on a root but the admitted memory of the same text
+        does not, so only the candidate goes.
+        """
+        found: Dict[str, Dict[str, Any]] = {}
+        frontier = set(roots)
+        while frontier:
+            reached = {
+                handle: entry
+                for (owner, handle), entry in self._admitted.items()
+                if owner == tenant and handle not in found and handle not in roots and frontier & set(entry.get("compiled_from") or ())
+            }
+            found.update(reached)
+            frontier = set(reached)
+        gone = set(roots) | set(found)
+        out = [(handle, False, entry) for handle, entry in found.items()]
+        for (owner, handle), entry in self._candidates.items():
+            if owner == tenant and handle not in gone and gone & set(entry.get("compiled_from") or ()):
+                out.append((handle, (tenant, handle) in self._admitted, entry))
+        return out
+
     def expire(self, *, handle: str, cause: str, actor: str = "lifecycle", tenant: str = "default") -> OperationResult:
+        """Expire a memory for good: seal, tombstone, propagate, erase bytes.
+
+        EXPIRED is terminal: the content digest is tombstoned for the tenant, so
+        a replayed WRITE is refused, also after a restart, and copies of the
+        same text under other handles expire with it. Every artifact compiled
+        from it, at any depth and including unreviewed candidates, is EXPIRED
+        with its own receipt naming the invalidated COMPILE receipt. If such a
+        receipt cannot be sealed the artifact is reported and is no longer
+        served, because its source is gone. Bytes the plane cannot delete are
+        reported, never assumed erased.
+        """
         policy = self.policy
-        meta = self._admitted.get((tenant, handle)) or self._candidates.get((tenant, handle))
+        key = (tenant, handle)
+        meta = self._admitted.get(key) or self._candidates.get(key)
         if meta is None:
             return OperationResult(False, Lifecycle.BLOCKED, reason="no such handle for tenant %s" % tenant)
+        digest = meta["content_digest"]
         # Receipt-first: seal the EXPIRE receipt before mutating bookkeeping.
         try:
-            receipt = self._receipt(policy, "EXPIRE", handle=handle, cause=cause, actor=actor, content_digest=meta["content_digest"], result=Lifecycle.EXPIRED)
+            receipt = self._receipt(policy, "EXPIRE", handle=handle, tenant=tenant, cause=cause, actor=actor, content_digest=digest, result=Lifecycle.EXPIRED)
         except Exception as exc:  # noqa: BLE001
             return OperationResult(False, Lifecycle.BLOCKED, reason="receipt seal failed (%s); memory not expired" % exc)
-        self._admitted.pop((tenant, handle), None)
-        self._candidates.pop((tenant, handle), None)
-        # Tombstone propagation (SPEC 6.1.3): expiring a source invalidates
-        # every COMPILE artifact derived from it. Each derived artifact is
-        # EXPIRED with its own receipt naming the invalidated COMPILE
-        # receipt - nothing is deleted without a trace. A propagation
-        # receipt that cannot be sealed is reported honestly and the
-        # artifact stays admitted (no silent deletion, no fake expiry).
+        copies = set(self._handles.get((tenant, digest), ())) - {handle}
+        descendants = self._descendants(tenant, copies | {handle})
+        self._tombstone(key, digest, propagated=False)
+        problems = [self._erase(tenant, handle)]
         propagated: List[str] = []
-        propagation_failures: List[str] = []
-        for key, dep in list(self._admitted.items()):
-            dep_tenant, dep_handle = key
-            if dep_tenant != tenant or handle not in (dep.get("compiled_from") or ()):
-                continue
+        failures: List[str] = []
+
+        def follow(dep_handle: str, dep_digest: str, **fields: Any) -> bool:
             try:
-                self._receipt(
-                    policy,
-                    "EXPIRE",
-                    handle=dep_handle,
-                    cause="tombstone propagation from source %s (%s)" % (handle, cause),
-                    actor=actor,
-                    content_digest=dep["content_digest"],
-                    propagated_from=handle,
-                    invalidated_compile_receipt=dep.get("compile_receipt_digest"),
-                    result=Lifecycle.EXPIRED,
-                )
+                self._receipt(policy, "EXPIRE", handle=dep_handle, tenant=tenant, actor=actor, content_digest=dep_digest, result=Lifecycle.EXPIRED, **fields)
             except Exception as exc:  # noqa: BLE001 - honest failure, never a silent deletion
-                propagation_failures.append("%s (%s)" % (dep_handle, exc))
+                failures.append("%s (%s)" % (dep_handle, exc))
+                return False
+            return True
+
+        for copy in sorted(copies):
+            if follow(copy, digest, cause="same content as %s (%s)" % (handle, cause), duplicate_of=handle):
+                self._tombstone((tenant, copy), digest, propagated=False)
+                problems.append(self._erase(tenant, copy))
+        for dep_handle, candidate_only, dep in descendants:
+            fields: Dict[str, Any] = {
+                "cause": "tombstone propagation from source %s (%s)" % (handle, cause),
+                "propagated_from": handle,
+                "invalidated_compile_receipt": dep.get("compile_receipt_digest"),
+            }
+            if candidate_only:
+                fields["scope"] = "CANDIDATE"
+            if not follow(dep_handle, dep["content_digest"], **fields):
                 continue
-            self._admitted.pop(key, None)
             propagated.append(dep_handle)
+            if candidate_only:
+                self._drop(self._candidates, (tenant, dep_handle))
+                continue
+            self._tombstone((tenant, dep_handle), dep["content_digest"], propagated=True)
+            problems.append(self._erase(tenant, dep_handle))
         reason = cause
         if propagated:
             reason += "; tombstone propagated to %d compiled artifact(s): %s" % (len(propagated), ", ".join(propagated))
-        if propagation_failures:
-            reason += "; PROPAGATION_RECEIPT_FAILED (artifacts left admitted, no silent deletion): %s" % "; ".join(propagation_failures)
+        if failures:
+            reason += "; PROPAGATION_RECEIPT_FAILED (not expired on record, no longer served): %s" % "; ".join(failures)
+        problems = [problem for problem in problems if problem]
+        if problems:
+            reason += "; ERASURE_UNAVAILABLE (bytes may remain in the plane): %s" % "; ".join(problems)
         return OperationResult(True, Lifecycle.EXPIRED, handle=handle, receipt=receipt, reason=reason)

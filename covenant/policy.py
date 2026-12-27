@@ -64,7 +64,8 @@ class Policy:
     purposes and tenants default to ["*"]; an empty array matches nothing.
     Omitted or empty content_contains imposes no content condition. Each
     content string is a literal, case-insensitive substring that must occur.
-    Malformed matcher containers or elements are rejected at construction.
+    Malformed matcher containers or elements, and any effect outside the three
+    listed, are rejected at construction.
 
     Evaluation order is fixed: hard_deny, then review, then allow, then the
     default DENY. That order is the fail-closed posture of the Covenant.
@@ -86,6 +87,10 @@ class Policy:
         if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
             raise ValueError("policy rules must be a JSON array of rule mappings")
         for index, rule in enumerate(rules):
+            # A misspelled effect would otherwise never match, so an intended
+            # denial would silently fall through to a broader allow rule.
+            if rule.get("effect") not in ("allow", "review", "hard_deny"):
+                raise ValueError("policy rule %d effect must be allow, review or hard_deny" % index)
             for field in ("ops", "purposes", "tenants", "content_contains"):
                 if field not in rule:
                     continue
